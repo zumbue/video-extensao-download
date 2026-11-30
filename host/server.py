@@ -5,6 +5,7 @@ import os
 import shutil
 import socket
 import socketserver
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -13,11 +14,13 @@ from . import __version__
 from .download import BusyError, DownloadManager, js_runtimes, probe_media, ytdlp_version
 from .idle import IdleWatch
 from .naming import UserError, detect_network, load_catalog, parse_request
+from .updater import apply_update, check_for_update
 
 CLIENT_HEADER = "video-extensao-download"
 MAX_BODY = 32_768
 HOST = "127.0.0.1"
-EXTENSION_ROOT = Path(__file__).resolve().parents[1] / "extension"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+EXTENSION_ROOT = PROJECT_ROOT / "extension"
 STATIC_FILES = {
     "/": "popup.html",
     "/popup.html": "popup.html",
@@ -65,11 +68,24 @@ def keep_alive(path: str, busy: bool) -> str:
 
 
 class App:
-    def __init__(self, manager: DownloadManager, catalog: dict, probe=None, idle: IdleWatch | None = None):
+    def __init__(
+        self,
+        manager: DownloadManager,
+        catalog: dict,
+        probe=None,
+        idle: IdleWatch | None = None,
+        check_update=None,
+        run_update=None,
+        on_updated=None,
+    ):
         self.manager = manager
         self.catalog = catalog
         self.probe = probe or probe_media
         self.idle = idle
+        self.check_update = check_update or (lambda: check_for_update(PROJECT_ROOT, __version__))
+        self.run_update = run_update or (lambda: apply_update(PROJECT_ROOT, __version__))
+        self.on_updated = on_updated
+        self.update_lock = threading.Lock()
 
 
 def make_handler(app: App):
@@ -92,6 +108,15 @@ def make_handler(app: App):
             self._activity(path)
             if path == "/health":
                 self._send_json(200, health_payload(app.idle))
+                return
+            if path == "/update":
+                if not self._post_allowed():
+                    self._send_json(403, {"error": "Origem recusada."})
+                    return
+                try:
+                    self._send_json(200, app.check_update())
+                except UserError as exc:
+                    self._send_json(502, {"error": str(exc)})
                 return
             if path == "/downloads":
                 if not self._post_allowed():
@@ -121,6 +146,9 @@ def make_handler(app: App):
             self._activity(path)
             if path == "/download":
                 self._download()
+                return
+            if path == "/update":
+                self._update()
                 return
             if path == "/probe":
                 self._probe()
@@ -226,6 +254,37 @@ def make_handler(app: App):
                 self._send_json(409, {"error": str(exc)})
                 return
             self._send_json(202, job)
+
+        def _update(self) -> None:
+            if app.manager.busy():
+                self._send_json(409, {"error": "Espere o download atual terminar antes de atualizar."})
+                return
+            if not app.update_lock.acquire(blocking=False):
+                self._send_json(409, {"error": "Já existe uma atualização em andamento."})
+                return
+            try:
+                if app.idle is not None:
+                    app.idle.pause()
+                result = app.run_update()
+            except UserError as exc:
+                if app.idle is not None:
+                    app.idle.touch()
+                self._send_json(502, {"error": str(exc)})
+                return
+            except Exception:
+                if app.idle is not None:
+                    app.idle.touch()
+                self._send_json(500, {"error": "Não foi possível concluir a atualização."})
+                return
+            finally:
+                app.update_lock.release()
+            self._send_json(200, result)
+            if result.get("updated") and app.on_updated is not None:
+                timer = threading.Timer(0.35, app.on_updated)
+                timer.daemon = True
+                timer.start()
+            elif app.idle is not None:
+                app.idle.touch()
 
         def _probe(self) -> None:
             payload = self._read_payload()
@@ -349,7 +408,7 @@ def main() -> None:
     )
     manager = DownloadManager(downloads, on_settled=idle.note_settled, on_start=idle.pause)
     idle.busy_check = manager.busy
-    app = App(manager, load_catalog(), idle=idle)
+    app = App(manager, load_catalog(), idle=idle, on_updated=on_idle if idle.enabled else None)
     try:
         server = serve(app, port, inherited_socket())
     except OSError as exc:

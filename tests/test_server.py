@@ -82,9 +82,20 @@ class ServerTests(unittest.TestCase):
             ffmpeg_ok=lambda: True,
         )
         self.opened = []
+        self.updated_callback = threading.Event()
         manager.opener = self.opened.append
         self.manager = manager
-        self.server = serve(App(manager, load_catalog(), probe=probe), 0)
+        self.server = serve(
+            App(
+                manager,
+                load_catalog(),
+                probe=probe,
+                check_update=lambda: {"ok": True, "current": "1.0.5", "latest": "1.0.6", "available": True},
+                run_update=lambda: {"ok": True, "updated": True, "previous": "1.0.5", "version": "1.0.6"},
+                on_updated=self.updated_callback.set,
+            ),
+            0,
+        )
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -297,6 +308,23 @@ class ServerTests(unittest.TestCase):
         status, payload, _headers = call(self.port, "GET", "/health", client=None)
         self.assertEqual(status, 200)
         self.assertFalse(payload["idle_exit"])
+
+    def test_update_endpoints_check_origin_and_trigger_reload_hook(self):
+        status, denied, _headers = call(self.port, "GET", "/update", client=None)
+        self.assertEqual(status, 403)
+        status, denied, _headers = call(self.port, "POST", "/update", origin="https://evil.example")
+        self.assertEqual(status, 403)
+
+        status, checked, _headers = call(self.port, "GET", "/update", origin="chrome-extension://abc")
+        self.assertEqual(status, 200)
+        self.assertTrue(checked["available"])
+        self.assertEqual(checked["latest"], "1.0.6")
+
+        status, applied, _headers = call(self.port, "POST", "/update", origin="chrome-extension://abc")
+        self.assertEqual(status, 200)
+        self.assertTrue(applied["updated"])
+        self.assertEqual(applied["version"], "1.0.6")
+        self.assertTrue(self.updated_callback.wait(1.5))
 
 
 class IdleTests(unittest.TestCase):

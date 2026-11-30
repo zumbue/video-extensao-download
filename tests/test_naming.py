@@ -12,6 +12,7 @@ from host.naming import (
     auto_filename,
     detect_network,
     format_time,
+    is_audio_url,
     load_catalog,
     output_extension,
     parse_request,
@@ -101,6 +102,20 @@ class NamingTests(unittest.TestCase):
             self.assertEqual(parse_time(case["text"]), case["seconds"])
         for case in CASES["youtubeStarts"]:
             self.assertEqual(youtube_start(case["url"]), case["seconds"], case["url"])
+        for case in CASES["audioUrls"]:
+            self.assertEqual(is_audio_url(case["url"]), case["expected"], case["url"])
+
+    def test_music_links_and_mp3_filenames_default_to_audio_when_quality_is_omitted(self):
+        music = parse_request({"url": "https://music.youtube.com/watch?v=abc"}, self.catalog)
+        self.assertEqual(music.quality, "audio")
+        named = parse_request({"url": "https://www.youtube.com/watch?v=abc", "filename": "faixa.mp3"}, self.catalog)
+        self.assertEqual(named.quality, "audio")
+        self.assertEqual(named.filename, "faixa")
+        explicit = parse_request(
+            {"url": "https://music.youtube.com/watch?v=abc", "quality": "720"},
+            self.catalog,
+        )
+        self.assertEqual(explicit.quality, "720")
 
 
 if __name__ == "__main__":

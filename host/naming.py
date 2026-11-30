@@ -14,6 +14,16 @@ from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG_PATH = ROOT / "extension" / "networks.json"
+AUDIO_HOSTS = (
+    "music.youtube.com",
+    "soundcloud.com",
+    "bandcamp.com",
+    "deezer.com",
+    "open.spotify.com",
+    "spotify.com",
+    "tidal.com",
+    "music.apple.com",
+)
 MEDIA_EXTENSION = re.compile(r"\.(mp4|mp3|zip|webm|mkv|m4a)$", re.IGNORECASE)
 FORBIDDEN = re.compile(r"[\x00-\x1f:*?\"<>|]+")
 MAX_SECONDS = 48 * 60 * 60
@@ -57,6 +67,14 @@ def detect_network(url: str, catalog: dict) -> dict | None:
         if any(host_matches(hostname, pattern) for pattern in network["hosts"]):
             return {"id": network["id"], "label": network["label"]}
     return {"id": "outra", "label": "Outra rede"}
+
+
+def is_audio_url(url: str) -> bool:
+    parsed = urlparse(str(url or "").strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return False
+    hostname = parsed.hostname.lower().removeprefix("www.")
+    return any(host_matches(hostname, pattern) for pattern in AUDIO_HOSTS)
 
 
 def auto_filename(network_id: str | None, moment: datetime) -> str:
@@ -190,13 +208,14 @@ def parse_request(payload: object, catalog: dict, moment: datetime | None = None
     network = detect_network(url, catalog)
     if network is None:
         raise UserError("Use um link http ou https.")
-    quality = payload.get("quality", "best")
-    known = {item["id"] for item in catalog["qualities"]}
-    if not isinstance(quality, str) or quality not in known:
-        raise UserError("Qualidade desconhecida.")
     raw_name = payload.get("filename", "")
     if not isinstance(raw_name, str):
         raise UserError("O nome do arquivo é inválido.")
+    audio_hint = is_audio_url(url) or bool(re.search(r"\.(mp3|m4a|opus|ogg)$", raw_name.strip(), re.IGNORECASE))
+    quality = payload.get("quality", "audio" if audio_hint else "best")
+    known = {item["id"] for item in catalog["qualities"]}
+    if not isinstance(quality, str) or quality not in known:
+        raise UserError("Qualidade desconhecida.")
     filename = sanitize_filename(raw_name) if raw_name.strip() else auto_filename(
         network["id"], moment or datetime.now())
     compress = payload.get("compress", False)

@@ -59,10 +59,18 @@ class NativeHostTests(unittest.TestCase):
         self.assertIn("Video Extensao Download.lnk", installer)
 
     def test_launcher_is_crlf_and_points_at_the_host(self):
+        for rel in ("Instalar.bat", "run.bat", "scripts/ved-host.cmd", "scripts/install-windows.ps1"):
+            raw = (ROOT / rel).read_bytes()
+            self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), rel)
+            self.assertTrue(all(byte < 128 for byte in raw), rel)
         cmd = (ROOT / "scripts" / "ved-host.cmd").read_bytes()
         self.assertTrue(cmd.startswith(b"@echo off\r\n"))
-        self.assertNotIn(b"\n", cmd.replace(b"\r\n", b""))
         self.assertIn(b"ved_host.py", cmd)
+        bat = (ROOT / "Instalar.bat").read_text(encoding="utf-8")
+        self.assertNotIn("mshta", bat.lower())
+        self.assertNotIn('-Root "%~dp0"', bat)
+        self.assertIn("install-windows.ps1", bat)
+        self.assertIn("pause", bat.lower())
 
     def test_start_server_does_not_spawn_when_the_port_is_open(self):
         with mock.patch("scripts.ved_host.port_open", return_value=True), mock.patch("scripts.ved_host._spawn") as spawn:

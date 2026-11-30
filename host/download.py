@@ -19,13 +19,20 @@ from .reveal import launch_file_manager
 
 QUALITIES = {
     "best": "bv*+ba/b",
-    "1080": "bv*[height<=1080]+ba/b[height<=1080]/b[height<=1080]",
-    "720": "bv*[height<=720]+ba/b[height<=720]/b[height<=720]",
-    "480": "bv*[height<=480]+ba/b[height<=480]/b[height<=480]",
-    "360": "bv*[height<=360]+ba/b[height<=360]/b[height<=360]",
+    "1080": "bv*+ba/b",
+    "720": "bv*+ba/b",
+    "480": "bv*+ba/b",
+    "360": "bv*+ba/b",
     "audio": "bestaudio/best",
 }
-PREFERRED_EXTENSIONS = (".mp4", ".mp3", ".m4a", ".webm", ".mkv", ".opus", ".ogg")
+QUALITY_RESOLUTIONS = {
+    "1080": 1080,
+    "720": 720,
+    "480": 480,
+    "360": 360,
+}
+VIDEO_EXTENSIONS = (".mp4", ".webm", ".mkv", ".m4a", ".mp3", ".opus", ".ogg")
+AUDIO_EXTENSIONS = (".mp3", ".m4a", ".opus", ".ogg", ".flac", ".wav", ".webm", ".mp4")
 IGNORED_EXTENSIONS = {".part", ".ytdl", ".jpg", ".jpeg", ".png", ".webp", ".json"}
 PARTIAL_EXTENSIONS = {".mp4", ".mp3", ".m4a", ".webm", ".mkv", ".opus", ".ogg", ".part", ".ts"}
 # Reencodar um trecho longo trava o FFmpeg no vídeo inteiro. Cortes curtos continuam precisos.
@@ -155,6 +162,13 @@ def format_selector(quality: str) -> str:
         raise UserError("Qualidade desconhecida.") from exc
 
 
+def format_sort(quality: str) -> list[str]:
+    if quality not in QUALITIES:
+        raise UserError("Qualidade desconhecida.")
+    resolution = QUALITY_RESOLUTIONS.get(quality)
+    return [f"res:{resolution}"] if resolution else []
+
+
 def unique_destination(directory: Path, stem: str, extension: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     candidate = directory / f"{stem}{extension}"
@@ -165,14 +179,15 @@ def unique_destination(directory: Path, stem: str, extension: str) -> Path:
     return candidate
 
 
-def pick_media(directory: Path) -> Path:
+def pick_media(directory: Path, quality: str = "best") -> Path:
     files = [
         path for path in directory.rglob("*")
         if path.is_file() and path.suffix.lower() not in IGNORED_EXTENSIONS
     ]
     if not files:
         raise UserError("O download terminou sem arquivo.")
-    for extension in PREFERRED_EXTENSIONS:
+    preferred = AUDIO_EXTENSIONS if quality == "audio" else VIDEO_EXTENSIONS
+    for extension in preferred:
         matches = [path for path in files if path.suffix.lower() == extension]
         if matches:
             return max(matches, key=lambda path: path.stat().st_size)
@@ -414,7 +429,14 @@ class DownloadManager:
                 self._runner(request.url, self._options(request, temporary, job))
             if job.cancel_event.is_set():
                 raise DownloadCancelled()
-            destination = self._store(pick_media(temporary), request)
+            produced = pick_media(temporary, request.quality)
+            if request.quality == "audio" and produced.suffix.lower() != ".mp3" and self._runner is default_runner:
+                job.update(state="running", progress=100, message="Processando...", speed=None)
+                with track_children(tracker):
+                    produced = self._extract_mp3(produced, temporary)
+            if job.cancel_event.is_set():
+                raise DownloadCancelled()
+            destination = self._store(produced, request)
             job.update(
                 state="done",
                 progress=100,
@@ -441,6 +463,30 @@ class DownloadManager:
             shutil.rmtree(temporary, ignore_errors=True)
             if self._on_settled is not None:
                 self._on_settled()
+
+    def _extract_mp3(self, source: Path, temporary: Path) -> Path:
+        target = temporary / "converted.mp3"
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-vn",
+                "-i",
+                str(source),
+                "-codec:a",
+                "libmp3lame",
+                "-b:a",
+                "192k",
+                str(target),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if result.returncode != 0 or not target.is_file():
+            raise UserError("Não foi possível converter o áudio para MP3.")
+        return target
 
     def _store(self, produced: Path, request: DownloadRequest) -> Path:
         if request.compress:
@@ -489,15 +535,20 @@ class DownloadManager:
             "progress_hooks": [hook],
             "concurrent_fragment_downloads": 1,
         }
+        sort_order = format_sort(request.quality)
+        if sort_order:
+            options["format_sort"] = sort_order
         runtimes = js_runtimes()
         if runtimes:
             options["js_runtimes"] = runtimes
             options["remote_components"] = ["ejs:github"]
         if request.quality == "audio":
+            options["keepvideo"] = False
             options["postprocessors"] = [{
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": "mp3",
                 "preferredquality": "192",
+                "nopostoverwrites": False,
             }]
             options["final_ext"] = "mp3"
         else:

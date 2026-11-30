@@ -93,5 +93,22 @@
     {"url": "https://www.youtube.com/watch?v=abc", "seconds": null},
     {"url": "https://www.youtube.com/watch?v=abc&t=depois", "seconds": null},
     {"url": "https://vimeo.com/1?t=10", "seconds": null}
+  ],
+  "audioUrls": [
+    {"url": "https://music.youtube.com/watch?v=abc", "expected": true},
+    {"url": "https://soundcloud.com/artist/track", "expected": true},
+    {"url": "https://open.spotify.com/track/abc", "expected": true},
+    {"url": "https://www.youtube.com/watch?v=abc", "expected": false},
+    {"url": "https://www.tiktok.com/@user/video/1", "expected": false},
+    {"url": "notaurl", "expected": false}
+  ],
+  "versions": [
+    {"candidate": "v1.0.6", "current": "1.0.5", "newer": true},
+    {"candidate": "1.0.10", "current": "1.0.9", "newer": true},
+    {"candidate": "v2.0.0", "current": "1.9.9", "newer": true},
+    {"candidate": "v1.1", "current": "1.0.9", "newer": true},
+    {"candidate": "v1.0.5", "current": "1.0.5", "newer": false},
+    {"candidate": "1.0.4", "current": "1.0.5", "newer": false},
+    {"candidate": "invalido", "current": "1.0.5", "newer": false}
   ]
 }

@@ -62,12 +62,60 @@ def _spawn(command: list[str], env: dict) -> None:
         )
 
 
+def _windows_path(current: str) -> str:
+    if sys.platform != "win32":
+        return current
+    parts: list[str] = []
+    try:
+        import winreg
+
+        roots = (
+            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+            (winreg.HKEY_CURRENT_USER, r"Environment"),
+        )
+        for hive, subkey in roots:
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    raw, _ = winreg.QueryValueEx(key, "Path")
+                if isinstance(raw, str):
+                    parts.extend(os.path.expandvars(raw).split(";"))
+            except OSError:
+                continue
+    except ImportError:
+        pass
+    parts.extend(current.split(";"))
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    prog_files = os.environ.get("ProgramFiles", "")
+    if local_app:
+        parts.append(str(Path(local_app) / "Microsoft" / "WinGet" / "Links"))
+        pkgs = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
+        if pkgs.is_dir():
+            for exe in ("ffmpeg.exe", "node.exe", "deno.exe"):
+                for match in pkgs.rglob(exe):
+                    parts.append(str(match.parent))
+    if prog_files:
+        parts.append(str(Path(prog_files) / "nodejs"))
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for entry in parts:
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            ordered.append(cleaned)
+    return ";".join(ordered)
+
+
 def start_server(port: int | None = None) -> bool:
     chosen = int(os.environ.get("MDE_PORT", "8734")) if port is None else port
     if port_open(HOST, chosen):
         return False
     env = os.environ.copy()
+    env["PATH"] = _windows_path(env.get("PATH", ""))
     env["MDE_IDLE_EXIT"] = "1"
+    env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
     _spawn(server_command(), env)
     return True

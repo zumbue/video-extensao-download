@@ -46,10 +46,16 @@ def _files() -> list[Path]:
     return chosen
 
 
+CRLF_SUFFIXES = {".bat", ".cmd", ".ps1"}
+
+
 def _write(archive: zipfile.ZipFile, path: Path, arcname: str) -> None:
     info = zipfile.ZipInfo.from_file(path, arcname)
     info.compress_type = zipfile.ZIP_DEFLATED
-    archive.writestr(info, path.read_bytes())
+    raw = path.read_bytes()
+    if path.suffix.lower() in CRLF_SUFFIXES:
+        raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\n", b"\r\n")
+    archive.writestr(info, raw)
 
 
 def main() -> None:

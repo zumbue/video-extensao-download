@@ -67,6 +67,14 @@ for (const item of cases.youtubeStarts) {
   check(detect.youtubeStart(item.url), item.seconds, item.url);
 }
 
+for (const item of cases.audioUrls) {
+  check(detect.isAudioUrl(item.url), item.expected, `audio ${item.url}`);
+}
+
+for (const item of cases.versions) {
+  check(detect.isNewerVersion(item.candidate, item.current), item.newer, `versao ${item.candidate} > ${item.current}`);
+}
+
 if (failed) {
   process.exit(1);
 }

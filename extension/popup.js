@@ -1,6 +1,8 @@
 const SERVICE = "http://127.0.0.1:8734";
 const CLIENT = "video-extensao-download";
 const NATIVE_HOST = "com.videoextensao.download";
+const REPO_RELEASES = "https://api.github.com/repos/zumbue/video-extensao-download/releases/latest";
+const UPDATE_CACHE_MS = 5 * 60 * 1000;
 
 const form = document.querySelector("#form");
 const urlInput = document.querySelector("#url");
@@ -11,6 +13,7 @@ const networkNode = document.querySelector("#network");
 const qualitiesNode = document.querySelector("#qualities");
 const extNode = document.querySelector("#ext");
 const serviceNode = document.querySelector("#service");
+const updateButton = document.querySelector("#update");
 const bannerNode = document.querySelector("#banner");
 const progressWrap = document.querySelector("#progress-wrap");
 const barNode = document.querySelector("#bar");
@@ -45,6 +48,7 @@ const headers = { "X-Mde-Client": CLIENT };
 let catalog = null;
 let pageLink = "";
 let quality = "best";
+let qualityChosen = false;
 let autoName = true;
 let stamp = null;
 let jobId = null;
@@ -69,6 +73,7 @@ let healthTimer = null;
 let idleMark = null;
 let wakeGeneration = 0;
 let healthInFlight = null;
+let updateInfo = { state: "idle", latest: null, available: false };
 
 function storage() {
   return browserApi?.storage?.session;
@@ -326,16 +331,17 @@ function activeTrim() {
 }
 
 function probeMessage() {
+  const whole = quality === "audio" ? "Vazio baixa o áudio inteiro." : "Vazio baixa o vídeo inteiro.";
   if (probeState === "loading") {
     return "Medindo a duração…";
   }
   if (duration) {
-    return `Duração ${globalThis.MDE.formatTime(duration)}. Vazio baixa o vídeo inteiro.`;
+    return `Duração ${globalThis.MDE.formatTime(duration)}. ${whole}`;
   }
   if (probeState === "unknown" || probeState === "offline") {
-    return "Digite o início e o fim. Vazio baixa o vídeo inteiro.";
+    return `Digite o início e o fim. ${whole}`;
   }
-  return "Vazio baixa o vídeo inteiro.";
+  return whole;
 }
 
 function placeHandles(start, end) {
@@ -411,6 +417,7 @@ function render() {
   }
   for (const button of qualitiesNode.querySelectorAll("button")) {
     button.disabled = Boolean(jobId);
+    button.setAttribute("aria-pressed", String(button.dataset.quality === quality));
   }
 
   if (health?.resting) {
@@ -443,13 +450,30 @@ function render() {
     const runtime = health.js_runtime ? `Runtime ${health.js_runtime}.` : "Sem Node ou Deno: o YouTube pode falhar.";
     hintNode.textContent = `Salva em ~/Downloads/Video Extensao Download. ${runtime}`;
   }
+  renderUpdate();
   renderDownloads();
 }
 
+function knownQuality(value) {
+  return Boolean(catalog?.qualities?.some((item) => item.id === value));
+}
+
+function applyAutoQuality(url) {
+  if (qualityChosen) {
+    return;
+  }
+  quality = globalThis.MDE.isAudioUrl(url) ? "audio" : "best";
+}
+
 function selectQuality(next) {
+  if (!knownQuality(next)) {
+    return;
+  }
   quality = next;
-  for (const button of qualitiesNode.querySelectorAll("button")) {
-    button.setAttribute("aria-pressed", String(button.dataset.quality === quality));
+  qualityChosen = true;
+  const session = storage();
+  if (session) {
+    session.set({ pendingQuality: { quality: next, at: Date.now() } }).catch(() => {});
   }
   render();
   saveDraft();
@@ -482,6 +506,7 @@ function fillUrl(url) {
   urlInput.value = url;
   stamp = new Date().toISOString();
   autoName = true;
+  applyAutoQuality(url);
   startInput.value = "";
   endInput.value = "";
   const hinted = globalThis.MDE.youtubeStart(url);
@@ -506,9 +531,14 @@ async function currentPageUrl() {
 
 async function loadInitialUrl() {
   const session = storage();
-  const stored = session ? await session.get(["pendingUrl"]) : {};
+  const stored = session ? await session.get(["pendingUrl", "pendingQuality"]) : {};
   if (session) {
     await session.remove(["draft", "pendingUrl"]);
+  }
+  const savedQuality = stored.pendingQuality;
+  if (savedQuality && knownQuality(savedQuality.quality) && Date.now() - Number(savedQuality.at || 0) < 5 * 60 * 1000) {
+    quality = savedQuality.quality;
+    qualityChosen = true;
   }
   if (stored.pendingUrl && /^https?:/i.test(stored.pendingUrl)) {
     fillUrl(stored.pendingUrl);
@@ -517,8 +547,11 @@ async function loadInitialUrl() {
   const params = new URLSearchParams(location.search);
   if (params.get("url")) {
     urlInput.value = params.get("url");
-    if (params.get("quality")) {
+    if (knownQuality(params.get("quality"))) {
       quality = params.get("quality");
+      qualityChosen = true;
+    } else {
+      applyAutoQuality(urlInput.value);
     }
     compressInput.checked = params.get("compress") === "1";
     if (params.get("start")) {
@@ -657,7 +690,179 @@ async function checkHealth() {
   if (health?.ok && health.ffmpeg && health.ytdlp && probeState === "offline") {
     scheduleProbe();
   }
+  syncUpdateAvailability();
   render();
+}
+
+function localVersion() {
+  const rawManifest = browserApi?.runtime?.getManifest?.()?.version
+    || globalThis.browser?.runtime?.getManifest?.()?.version;
+  const manifestVer = globalThis.MDE.normalizeVersion(rawManifest);
+  const hostVer = globalThis.MDE.normalizeVersion(health?.version);
+  if (manifestVer && hostVer) {
+    return globalThis.MDE.isNewerVersion(manifestVer, hostVer) ? hostVer : manifestVer;
+  }
+  return manifestVer || hostVer || null;
+}
+
+function syncUpdateAvailability() {
+  const current = localVersion();
+  updateInfo.available = Boolean(
+    updateInfo.latest && current && globalThis.MDE.isNewerVersion(updateInfo.latest, current),
+  );
+}
+
+function renderUpdate() {
+  if (!updateButton) {
+    return;
+  }
+  const current = localVersion();
+  const busy = Boolean(jobId) || updateInfo.state === "checking" || updateInfo.state === "updating";
+  updateButton.disabled = busy;
+  updateButton.classList.toggle("available", Boolean(updateInfo.available));
+  if (updateInfo.state === "updating") {
+    updateButton.textContent = "atualizando…";
+    updateButton.title = "Baixando e aplicando a nova versão…";
+  } else if (updateInfo.state === "checking") {
+    updateButton.textContent = "verificando…";
+    updateButton.title = "Consultando o repositório no GitHub…";
+  } else if (updateInfo.available && updateInfo.latest) {
+    updateButton.textContent = "atualizar";
+    updateButton.title = `Nova versão ${updateInfo.latest} disponível — clique para atualizar`;
+  } else {
+    updateButton.textContent = "atualizar";
+    updateButton.title = current
+      ? `Atualizado (v${current}) — clique para verificar`
+      : "Verificar atualizações no GitHub";
+  }
+}
+
+function reloadExtension() {
+  if (browserApi?.runtime?.reload) {
+    browserApi.runtime.reload();
+    return;
+  }
+  if (globalThis.browser?.runtime?.reload) {
+    globalThis.browser.runtime.reload();
+    return;
+  }
+  if (!isExtension()) {
+    location.reload();
+  }
+}
+
+async function checkRemoteUpdate(force = false) {
+  const session = storage();
+  if (!force && session) {
+    try {
+      const stored = await session.get(["updateCache"]);
+      const cached = stored?.updateCache;
+      if (cached?.latest && Date.now() - Number(cached.checkedAt || 0) < UPDATE_CACHE_MS) {
+        updateInfo.latest = cached.latest;
+        syncUpdateAvailability();
+        render();
+        return;
+      }
+    } catch {
+    }
+  }
+  let latest = null;
+  try {
+    const response = await fetch(REPO_RELEASES, {
+      headers: { Accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (response.ok) {
+      const data = await response.json();
+      latest = globalThis.MDE.normalizeVersion(data?.tag_name);
+    }
+  } catch {
+  }
+  if (!latest && health?.ok && !health.idle && !health.resting) {
+    try {
+      const response = await fetch(`${SERVICE}/update`, {
+        headers,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (response.ok) {
+        const data = await response.json();
+        latest = globalThis.MDE.normalizeVersion(data?.latest);
+      }
+    } catch {
+    }
+  }
+  if (latest) {
+    updateInfo.latest = latest;
+    if (session) {
+      session.set({ updateCache: { latest, checkedAt: Date.now() } }).catch(() => {});
+    }
+  }
+  syncUpdateAvailability();
+  render();
+}
+
+async function performUpdate() {
+  updateInfo.state = "updating";
+  setBanner("", "");
+  render();
+  try {
+    if (!health?.ok || health.resting || health.idle) {
+      await wakeService();
+    }
+    if (!health?.ok) {
+      throw new Error("O serviço local não iniciou. Abra o Instalar uma vez para ativar.");
+    }
+    clearTimeout(idleMark);
+    const response = await fetch(`${SERVICE}/update`, {
+      method: "POST",
+      headers,
+    });
+    if (!response.ok) {
+      throw new Error(await readError(response));
+    }
+    const result = await response.json();
+    const nextVersion = globalThis.MDE.normalizeVersion(result.version || result.latest) || updateInfo.latest;
+    updateInfo.state = "idle";
+    updateInfo.latest = nextVersion;
+    updateInfo.available = false;
+    const session = storage();
+    if (session && nextVersion) {
+      session.set({ updateCache: { latest: nextVersion, checkedAt: Date.now() } }).catch(() => {});
+    }
+    render();
+    if (result.updated) {
+      setBanner("ok", `Atualizado para a versão ${result.version}! Recarregando…`);
+      await delay(1200);
+      reloadExtension();
+    } else {
+      setBanner("ok", `Já está na versão mais recente (${result.version}).`);
+    }
+  } catch (error) {
+    updateInfo.state = "idle";
+    syncUpdateAvailability();
+    setBanner("bad", error.message || "Não foi possível atualizar.");
+    render();
+  }
+}
+
+async function onUpdateClick() {
+  if (jobId || updateInfo.state === "updating" || updateInfo.state === "checking") {
+    return;
+  }
+  if (!updateInfo.available) {
+    updateInfo.state = "checking";
+    setBanner("", "");
+    render();
+    await checkRemoteUpdate(true);
+    updateInfo.state = "idle";
+    render();
+    if (!updateInfo.available) {
+      const current = localVersion();
+      setBanner("ok", current ? `Já está atualizado na versão ${current}.` : "Já está atualizado.");
+      return;
+    }
+  }
+  await performUpdate();
 }
 
 async function readError(response) {
@@ -793,6 +998,10 @@ async function startDownload() {
     render();
     return;
   }
+  if (/\.(mp3|m4a|opus|ogg)$/i.test(filenameInput.value.trim())) {
+    quality = "audio";
+    qualityChosen = true;
+  }
   const filename = globalThis.MDE.sanitizeFilename(filenameInput.value);
   filenameInput.value = filename;
   downloadButton.disabled = true;
@@ -813,6 +1022,10 @@ async function startDownload() {
       throw new Error(await readError(response));
     }
     const job = await response.json();
+    const session = storage();
+    if (session) {
+      session.remove(["pendingQuality"]).catch(() => {});
+    }
     jobId = job.id;
     downloadsOpen = true;
     await saveDraft();
@@ -879,14 +1092,16 @@ form.addEventListener("submit", (event) => {
 });
 
 urlInput.addEventListener("input", () => {
-  if (!networkOf(urlInput.value.trim())) {
+  const trimmedUrl = urlInput.value.trim();
+  if (!networkOf(trimmedUrl)) {
     stamp = null;
   }
+  applyAutoQuality(trimmedUrl);
   noteUrlChange();
   syncName();
-  pageNote.hidden = !pageLink || urlInput.value.trim() !== pageLink;
+  pageNote.hidden = !pageLink || trimmedUrl !== pageLink;
   setBanner("", "");
-  if (/^https?:\/\//i.test(urlInput.value.trim())) {
+  if (/^https?:\/\//i.test(trimmedUrl)) {
     wakeService();
   }
   scheduleProbe();
@@ -895,7 +1110,12 @@ urlInput.addEventListener("input", () => {
 });
 
 filenameInput.addEventListener("input", () => {
-  autoName = filenameInput.value.trim() === suggestedName(urlInput.value.trim());
+  const typed = filenameInput.value.trim();
+  autoName = typed === suggestedName(urlInput.value.trim());
+  if (/\.(mp3|m4a|opus|ogg)$/i.test(typed)) {
+    quality = "audio";
+    qualityChosen = true;
+  }
   setBanner("", "");
   render();
   saveDraft();
@@ -926,6 +1146,7 @@ useTabButton.addEventListener("click", async () => {
   urlInput.value = tab.url;
   stamp = new Date().toISOString();
   autoName = true;
+  applyAutoQuality(tab.url);
   markPageLink(tab.url);
   noteUrlChange();
   syncName();
@@ -1177,6 +1398,9 @@ startInput.addEventListener("input", onTrimEdit);
 endInput.addEventListener("input", onTrimEdit);
 startInput.addEventListener("blur", () => onTrimBlur(startInput));
 endInput.addEventListener("blur", () => onTrimBlur(endInput));
+if (updateButton) {
+  updateButton.addEventListener("click", onUpdateClick);
+}
 
 async function boot() {
   const response = await fetch("networks.json");
@@ -1191,6 +1415,7 @@ async function boot() {
   }
   scheduleProbe();
   render();
+  checkRemoteUpdate(false).catch(() => {});
   if (sessionOpen) {
     await wakeService();
   } else {

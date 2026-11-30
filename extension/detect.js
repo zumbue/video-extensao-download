@@ -1,9 +1,34 @@
 // Mesmas regras de host/naming.py. Os testes em tests/cases.json cobrem os dois.
 (function () {
+  const AUDIO_HOSTS = [
+    "music.youtube.com",
+    "soundcloud.com",
+    "bandcamp.com",
+    "deezer.com",
+    "open.spotify.com",
+    "spotify.com",
+    "tidal.com",
+    "music.apple.com",
+  ];
+
   function hostMatches(hostname, pattern) {
     const host = String(hostname || "").toLowerCase().replace(/^www\./, "");
     const expected = String(pattern || "").toLowerCase().replace(/^www\./, "");
     return host === expected || host.endsWith(`.${expected}`);
+  }
+
+  function isAudioUrl(url) {
+    let parsed;
+    try {
+      parsed = new URL(String(url || "").trim());
+    } catch {
+      return false;
+    }
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return false;
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    return AUDIO_HOSTS.some((pattern) => hostMatches(hostname, pattern));
   }
 
   function detectNetwork(url, catalog) {
@@ -64,6 +89,46 @@
       return ".zip";
     }
     return quality === "audio" ? ".mp3" : ".mp4";
+  }
+
+  function normalizeVersion(raw) {
+    if (typeof raw !== "string") {
+      return null;
+    }
+    const cleaned = raw.trim().replace(/^[vV]/, "").trim();
+    if (!/^\d+(?:\.\d+){0,3}$/.test(cleaned)) {
+      return null;
+    }
+    return cleaned;
+  }
+
+  function parseVersion(raw) {
+    const cleaned = normalizeVersion(raw);
+    if (!cleaned) {
+      return null;
+    }
+    const parts = cleaned.split(".").map((piece) => Number(piece));
+    while (parts.length < 3) {
+      parts.push(0);
+    }
+    return parts;
+  }
+
+  function isNewerVersion(candidate, current) {
+    const cand = parseVersion(candidate);
+    const curr = parseVersion(current);
+    if (!cand || !curr) {
+      return false;
+    }
+    const width = Math.max(cand.length, curr.length);
+    for (let index = 0; index < width; index += 1) {
+      const left = cand[index] || 0;
+      const right = curr[index] || 0;
+      if (left !== right) {
+        return left > right;
+      }
+    }
+    return false;
   }
 
   const TIME_INVALID = "Tempo inválido. Use 1:30 ou 90,5.";
@@ -186,10 +251,14 @@
 
   globalThis.MDE = {
     hostMatches,
+    isAudioUrl,
     detectNetwork,
     autoFilename,
     sanitizeFilename,
     outputExtension,
+    normalizeVersion,
+    parseVersion,
+    isNewerVersion,
     parseTime,
     formatTime,
     youtubeStart,

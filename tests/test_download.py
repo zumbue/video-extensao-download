@@ -16,8 +16,10 @@ from host.download import (
     DownloadManager,
     Job,
     format_selector,
+    format_sort,
     media_facts,
     partial_bytes,
+    pick_media,
     precise_cut,
     unique_destination,
 )
@@ -62,9 +64,78 @@ def write_media(opts):
 
 class DownloadTests(unittest.TestCase):
     def test_format_heights(self):
-        self.assertIn("height<=1080", format_selector("1080"))
+        self.assertEqual(format_selector("1080"), "bv*+ba/b")
+        self.assertEqual(format_selector("720"), "bv*+ba/b")
         self.assertEqual(format_selector("audio"), "bestaudio/best")
         self.assertEqual(format_selector("best"), "bv*+ba/b")
+        self.assertEqual(format_sort("best"), [])
+        self.assertEqual(format_sort("audio"), [])
+        self.assertEqual(format_sort("1080"), ["res:1080"])
+        self.assertEqual(format_sort("720"), ["res:720"])
+        self.assertEqual(format_sort("480"), ["res:480"])
+        self.assertEqual(format_sort("360"), ["res:360"])
+
+    def test_quality_sort_handles_vertical_and_horizontal_resolutions(self):
+        import yt_dlp
+
+        vertical_formats = [
+            {"format_id": "v2160", "url": "https://x/1", "ext": "mp4", "width": 2160, "height": 3840, "vcodec": "av01", "acodec": "none", "tbr": 8000},
+            {"format_id": "v1080", "url": "https://x/2", "ext": "mp4", "width": 1080, "height": 1920, "vcodec": "vp9", "acodec": "none", "tbr": 4200},
+            {"format_id": "v720", "url": "https://x/3", "ext": "mp4", "width": 720, "height": 1280, "vcodec": "vp9", "acodec": "none", "tbr": 2000},
+            {"format_id": "v480", "url": "https://x/4", "ext": "mp4", "width": 480, "height": 854, "vcodec": "vp9", "acodec": "none", "tbr": 1000},
+            {"format_id": "v360", "url": "https://x/5", "ext": "mp4", "width": 360, "height": 640, "vcodec": "vp9", "acodec": "none", "tbr": 500},
+            {"format_id": "a1", "url": "https://x/6", "ext": "webm", "width": None, "height": None, "vcodec": "none", "acodec": "opus", "tbr": 128},
+        ]
+        expected = {
+            "best": "v2160+a1",
+            "1080": "v1080+a1",
+            "720": "v720+a1",
+            "480": "v480+a1",
+            "360": "v360+a1",
+        }
+        for quality, wanted in expected.items():
+            opts = {"quiet": True, "format": format_selector(quality)}
+            sort_order = format_sort(quality)
+            if sort_order:
+                opts["format_sort"] = sort_order
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                fmts = [dict(item) for item in vertical_formats]
+                ydl.sort_formats({"formats": fmts})
+                selector = ydl.build_format_selector(opts["format"])
+                picked = next(selector({"formats": fmts, "incomplete_formats": False}))
+                self.assertEqual(picked["format_id"], wanted, quality)
+
+    def test_audio_options_and_mp3_preference(self):
+        captured = {}
+
+        def write_audio(url, opts):
+            captured.clear()
+            captured.update(opts)
+            home = Path(opts["paths"]["home"])
+            home.mkdir(parents=True, exist_ok=True)
+            (home / "media.mp4").write_bytes(b"leftover-video")
+            (home / "media.mp3").write_bytes(b"mp3-bytes")
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            manager = DownloadManager(folder, runner=write_audio, ffmpeg_ok=lambda: True)
+            saved = wait_until(manager, manager.start(request(quality="audio"))["id"])
+            self.assertEqual(saved["state"], "done")
+            self.assertEqual(saved["name"], "youtube_2026-10-30_21-05-09.mp3")
+            self.assertEqual(Path(saved["path"]).read_bytes(), b"mp3-bytes")
+            self.assertEqual(captured["format"], "bestaudio/best")
+            self.assertEqual(captured["final_ext"], "mp3")
+            self.assertFalse(captured["keepvideo"])
+            self.assertNotIn("merge_output_format", captured)
+            self.assertNotIn("format_sort", captured)
+
+            zipped = wait_until(manager, manager.start(request(quality="audio", compress=True))["id"])
+            self.assertEqual(zipped["name"], "youtube_2026-10-30_21-05-09.zip")
+            with zipfile.ZipFile(zipped["path"]) as archive:
+                self.assertEqual(archive.namelist(), ["youtube_2026-10-30_21-05-09.mp3"])
+                self.assertEqual(archive.read("youtube_2026-10-30_21-05-09.mp3"), b"mp3-bytes")
+
+            self.assertEqual(pick_media(folder, "best").suffix, ".mp3")
 
     def test_unique_destination_adds_a_suffix(self):
         with tempfile.TemporaryDirectory() as directory:
