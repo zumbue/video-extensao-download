@@ -14,7 +14,7 @@ from . import __version__
 from .download import BusyError, DownloadManager, js_runtimes, probe_media, ytdlp_version
 from .idle import IdleWatch
 from .naming import UserError, detect_network, load_catalog, parse_request
-from .updater import apply_update, check_for_update
+from .updater import apply_update, check_for_update, migrate_downloads_folder
 
 CLIENT_HEADER = "video-extensao-download"
 MAX_BODY = 32_768
@@ -386,12 +386,16 @@ def _idle_seconds(name: str, default: float) -> float:
     return value if value > 0 else default
 
 
+def resolve_downloads_dir() -> Path:
+    configured = os.environ.get("MDE_DOWNLOADS")
+    if configured:
+        return Path(configured)
+    return migrate_downloads_folder()
+
+
 def main() -> None:
     port = int(os.environ.get("MDE_PORT", "8734"))
-    downloads = Path(os.environ.get(
-        "MDE_DOWNLOADS",
-        Path.home() / "Downloads" / "Video Extensao Download",
-    ))
+    downloads = resolve_downloads_dir()
     holder: dict = {}
 
     def on_idle() -> None:

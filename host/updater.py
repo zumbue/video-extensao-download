@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -18,6 +19,8 @@ REPO = "zumbue/video-extensao-download"
 REPO_URL = f"https://github.com/{REPO}"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 ASSET_NAME = "video-extensao-download.zip"
+OLD_DOWNLOADS_NAME = "Video Extensao Download"
+DOWNLOADS_FOLDER_NAME = "Mídia baixada"
 ALLOWED_HOSTS = {
     "github.com",
     "api.github.com",
@@ -229,7 +232,57 @@ def stamp_local_version(root: Path, version: str) -> None:
             pass
 
 
-def apply_update(root: Path, current_version: str, fetcher=None, run_pip: bool = True) -> dict:
+def _unique_entry(directory: Path, name: str) -> Path:
+    candidate = directory / name
+    if not candidate.exists():
+        return candidate
+    item = Path(name)
+    stem = item.stem or name
+    suffix = item.suffix
+    index = 2
+    while candidate.exists():
+        candidate = directory / f"{stem}-{index}{suffix}"
+        index += 1
+    return candidate
+
+
+def migrate_downloads_folder(base_dir: Path | None = None) -> Path:
+    parent = Path(base_dir) if base_dir is not None else (Path.home() / "Downloads")
+    new_dir = parent / DOWNLOADS_FOLDER_NAME
+    old_dir = parent / OLD_DOWNLOADS_NAME
+    if not old_dir.exists() or old_dir.is_symlink() or not old_dir.is_dir():
+        return new_dir
+    if not new_dir.exists():
+        try:
+            old_dir.rename(new_dir)
+            return new_dir
+        except OSError:
+            try:
+                shutil.move(str(old_dir), str(new_dir))
+                return new_dir
+            except OSError:
+                return new_dir
+    if new_dir.is_dir() and not new_dir.is_symlink():
+        for entry in list(old_dir.iterdir()):
+            target = _unique_entry(new_dir, entry.name)
+            try:
+                shutil.move(str(entry), target)
+            except OSError:
+                continue
+        try:
+            old_dir.rmdir()
+        except OSError:
+            pass
+    return new_dir
+
+
+def apply_update(
+    root: Path,
+    current_version: str,
+    fetcher=None,
+    run_pip: bool = True,
+    downloads_parent: Path | None = None,
+) -> dict:
     root = Path(root).resolve()
     local = installed_version(root, current_version)
     release = fetch_latest_release(fetcher=fetcher)
@@ -273,6 +326,11 @@ def apply_update(root: Path, current_version: str, fetcher=None, run_pip: bool =
 
     stamp_local_version(root, latest)
 
+    if downloads_parent is not None:
+        migrate_downloads_folder(downloads_parent)
+    elif run_pip and not os.environ.get("MDE_DOWNLOADS"):
+        migrate_downloads_folder()
+
     new_reqs = req_path.read_bytes() if req_path.is_file() else b""
     if run_pip and new_reqs and new_reqs != previous_reqs:
         try:
@@ -287,6 +345,20 @@ def apply_update(root: Path, current_version: str, fetcher=None, run_pip: bool =
         except OSError:
             pass
 
+    if run_pip:
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "host.updater", "--post-update"],
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except OSError:
+            pass
+
     return {
         "ok": True,
         "updated": True,
@@ -295,3 +367,12 @@ def apply_update(root: Path, current_version: str, fetcher=None, run_pip: bool =
         "latest": latest,
         "repo_url": REPO_URL,
     }
+
+
+def main() -> None:
+    if "--post-update" in sys.argv[1:] and not os.environ.get("MDE_DOWNLOADS"):
+        migrate_downloads_folder()
+
+
+if __name__ == "__main__":
+    main()

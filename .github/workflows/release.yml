@@ -21,4 +21,4 @@ jobs:
           python3 scripts/package_extension.py
           gh release create "$GITHUB_REF_NAME" dist/video-extensao-download.zip \
             --title "Video Extensão Download ${GITHUB_REF_NAME#v}" \
-            --notes "Extraia o ZIP e dê dois cliques em Instalar. Corrige o download de áudio em MP3 e o seletor de qualidade em vídeos verticais e horizontais, resolve a falha do instalador no Windows com suporte automático ao winget, e adiciona o botão Atualizar com recarregamento automático da extensão."
+            --notes "Extraia o ZIP e dê dois cliques em Instalar. Os arquivos agora são salvos em Downloads/Mídia baixada, e quem já tinha a pasta antiga Video Extensao Download tem ela renomeada automaticamente ao atualizar."

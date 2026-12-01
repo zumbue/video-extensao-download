@@ -448,7 +448,8 @@ function render() {
     serviceNode.textContent = "no ar";
     serviceNode.className = "service on";
     const runtime = health.js_runtime ? `Runtime ${health.js_runtime}.` : "Sem Node ou Deno: o YouTube pode falhar.";
-    hintNode.textContent = `Salva em ~/Downloads/Video Extensao Download. ${runtime}`;
+    const dest = onWindows() ? "Downloads\\Mídia baixada" : "~/Downloads/Mídia baixada";
+    hintNode.textContent = `Salva em ${dest}. ${runtime}`;
   }
   renderUpdate();
   renderDownloads();
@@ -832,7 +833,10 @@ async function performUpdate() {
     render();
     if (result.updated) {
       setBanner("ok", `Atualizado para a versão ${result.version}! Recarregando…`);
-      await delay(1200);
+      await delay(550);
+      health = null;
+      await checkHealth();
+      await delay(550);
       reloadExtension();
     } else {
       setBanner("ok", `Já está na versão mais recente (${result.version}).`);

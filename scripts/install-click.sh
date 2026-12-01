@@ -167,4 +167,4 @@ gui info "O serviço está pronto. No navegador, ative o modo do desenvolvedor e
 
 Abra o ícone da extensão, cole o link e clique em Baixar. O programa sobe ao colar o link e se encerra sozinho depois do download.
 
-Os arquivos vão para Downloads, na pasta Video Extensao Download."
+Os arquivos vão para Downloads, na pasta Mídia baixada."

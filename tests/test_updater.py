@@ -10,10 +10,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from host.naming import UserError
 from host.updater import (
+    DOWNLOADS_FOLDER_NAME,
     LATEST_RELEASE_URL,
+    OLD_DOWNLOADS_NAME,
     apply_update,
     check_for_update,
     is_newer_version,
+    migrate_downloads_folder,
     normalize_version,
     stamp_local_version,
 )
@@ -84,10 +87,26 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual(status["current"], "1.0.5")
             self.assertEqual(status["latest"], "1.0.6")
 
-            applied = apply_update(project, "1.0.5", fetcher=fake_fetch, run_pip=False)
+            downloads_base = project / "Downloads"
+            legacy_folder = downloads_base / OLD_DOWNLOADS_NAME
+            legacy_folder.mkdir(parents=True)
+            (legacy_folder / "video_antigo.mp4").write_bytes(b"conteudo")
+
+            applied = apply_update(
+                project,
+                "1.0.5",
+                fetcher=fake_fetch,
+                run_pip=False,
+                downloads_parent=downloads_base,
+            )
             self.assertTrue(applied["updated"])
             self.assertEqual(applied["previous"], "1.0.5")
             self.assertEqual(applied["version"], "1.0.6")
+            self.assertFalse(legacy_folder.exists())
+            self.assertEqual(
+                (downloads_base / DOWNLOADS_FOLDER_NAME / "video_antigo.mp4").read_bytes(),
+                b"conteudo",
+            )
             self.assertEqual((project / "extension" / "popup.js").read_bytes(), b"// novo popup\n")
             self.assertEqual((project / "Instalar.bat").read_bytes(), b"@echo off\r\necho ok\r\n")
             self.assertEqual((project / ".venv" / "keep.txt").read_text(encoding="utf-8"), "preservado")
@@ -148,6 +167,24 @@ class UpdaterTests(unittest.TestCase):
             stamp_local_version(project, "v1.0.8")
             self.assertIn('"1.0.8"', (project / "extension" / "manifest.json").read_text(encoding="utf-8"))
             self.assertIn('"1.0.8"', (project / "host" / "__init__.py").read_text(encoding="utf-8"))
+
+    def test_migrate_downloads_folder_merges_when_both_folders_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            old_dir = base / OLD_DOWNLOADS_NAME
+            new_dir = base / DOWNLOADS_FOLDER_NAME
+            old_dir.mkdir()
+            new_dir.mkdir()
+            (old_dir / "mesmo.mp4").write_bytes(b"antigo")
+            (old_dir / "unico.mp3").write_bytes(b"musica")
+            (new_dir / "mesmo.mp4").write_bytes(b"novo")
+
+            resolved = migrate_downloads_folder(base)
+            self.assertEqual(resolved, new_dir)
+            self.assertFalse(old_dir.exists())
+            self.assertEqual((new_dir / "mesmo.mp4").read_bytes(), b"novo")
+            self.assertEqual((new_dir / "mesmo-2.mp4").read_bytes(), b"antigo")
+            self.assertEqual((new_dir / "unico.mp3").read_bytes(), b"musica")
 
 
 if __name__ == "__main__":
