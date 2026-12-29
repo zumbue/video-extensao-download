@@ -13,14 +13,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from host.download import (
     BusyError,
+    DownloadCancelled,
     DownloadManager,
     Job,
     format_selector,
     format_sort,
+    is_retryable_download_error,
     media_facts,
     partial_bytes,
     pick_media,
     precise_cut,
+    run_with_retries,
     unique_destination,
 )
 from host.naming import DownloadRequest, UserError
@@ -420,6 +423,71 @@ class DownloadTests(unittest.TestCase):
             self.assertEqual(manager.reveal(None), folder.resolve())
             self.assertEqual(opened[1:], [folder.resolve(), folder.resolve(), folder.resolve()])
             outside.unlink()
+
+    def test_retries_transient_http_403_and_clears_stale_part_file(self):
+        self.assertTrue(is_retryable_download_error(RuntimeError("ERROR: unable to download video data: HTTP Error 403: Forbidden")))
+        self.assertFalse(is_retryable_download_error(DownloadCancelled()))
+        self.assertFalse(is_retryable_download_error(UserError("link ruim")))
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            attempts = []
+
+            def flaky_downloader(url, opts):
+                part = home / "media.f137.mp4.part"
+                attempts.append(part.exists())
+                if len(attempts) == 1:
+                    part.write_bytes(b"half-downloaded")
+                    raise RuntimeError("ERROR: unable to download video data: HTTP Error 403: Forbidden")
+                if len(attempts) == 2:
+                    raise RuntimeError("ERROR: HTTP Error 403: Forbidden")
+                (home / "media.mp4").write_bytes(b"ok")
+
+            run_with_retries(
+                "https://www.youtube.com/watch?v=abc",
+                {"paths": {"home": str(home)}},
+                downloader=flaky_downloader,
+                retry_delay=0,
+            )
+            # 1ª tentativa começa limpa; 2ª tenta retomar o .part; 3ª limpa o .part e baixa do zero.
+            self.assertEqual(attempts, [False, True, False])
+            self.assertEqual((home / "media.mp4").read_bytes(), b"ok")
+
+    def test_persisted_state_recovers_finished_and_interrupted_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            state_file = folder / "state.json"
+            first = DownloadManager(
+                folder,
+                runner=lambda url, opts: write_media(opts),
+                ffmpeg_ok=lambda: True,
+                state_path=state_file,
+            )
+            started = first.start(request(start_time=5, end_time=20))
+            self.assertEqual(started["url"], "https://www.youtube.com/watch?v=abc")
+            self.assertEqual(started["quality"], "720")
+            self.assertEqual(started["start_time"], 5)
+            self.assertEqual(started["end_time"], 20)
+            done = wait_until(first, started["id"])
+            self.assertEqual(done["state"], "done")
+
+            # Simula uma nova instância do servidor após o encerramento por inatividade.
+            restarted = DownloadManager(folder, runner=lambda url, opts: None, ffmpeg_ok=lambda: True, state_path=state_file)
+            recovered = restarted.get(started["id"])
+            self.assertIsNotNone(recovered)
+            self.assertEqual(recovered["state"], "done")
+            self.assertEqual(recovered["name"], done["name"])
+            self.assertEqual(restarted.library()["recent"]["id"], started["id"])
+            self.assertIsNone(restarted.get("outro-id"))
+
+            # Se o processo anterior caiu com estado "running", reporta erro claro em vez de travar em running.
+            state_file.write_text(
+                '{"id": "interrompido", "state": "running", "progress": 48.8, "url": "https://youtu.be/abc"}',
+                encoding="utf-8",
+            )
+            crashed = restarted.get("interrompido")
+            self.assertEqual(crashed["state"], "error")
+            self.assertIn("encerrado", crashed["error"])
 
 
 if __name__ == "__main__":

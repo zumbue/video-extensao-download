@@ -300,7 +300,6 @@ def apply_update(
     read = fetcher or _default_fetch
     archive_bytes = read(release["download_url"], "application/octet-stream", MAX_ARCHIVE_BYTES)
     req_path = root / "host" / "requirements.txt"
-    previous_reqs = req_path.read_bytes() if req_path.is_file() else b""
 
     try:
         with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
@@ -332,10 +331,20 @@ def apply_update(
         migrate_downloads_folder()
 
     new_reqs = req_path.read_bytes() if req_path.is_file() else b""
-    if run_pip and new_reqs and new_reqs != previous_reqs:
+    if run_pip and new_reqs:
         try:
             subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "-q", "-r", str(req_path)],
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--upgrade",
+                    "--disable-pip-version-check",
+                    "-q",
+                    "-r",
+                    str(req_path),
+                ],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

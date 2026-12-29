@@ -1,5 +1,6 @@
 """Download com yt-dlp, qualidade escolhida e ZIP opcional."""
 
+import json
 import math
 import os
 import shutil
@@ -254,11 +255,100 @@ def probe_media(url: str) -> dict:
     return media_facts(info)
 
 
-def default_runner(url: str, opts: dict) -> None:
+RETRYABLE_ERROR_SNIPPETS = (
+    "http error 403",
+    "http error 416",
+    "http error 429",
+    "http error 500",
+    "http error 502",
+    "http error 503",
+    "http error 504",
+    "timed out",
+    "connection reset",
+    "incompleteread",
+    "remotedisconnected",
+    "eof occurred in violation of protocol",
+    "unable to download video data",
+)
+
+
+def is_retryable_download_error(exc: BaseException) -> bool:
+    if isinstance(exc, (DownloadCancelled, UserError)):
+        return False
+    if exc.__class__.__name__ == "DownloadCancelled":
+        return False
+    text = str(exc).lower()
+    return any(snippet in text for snippet in RETRYABLE_ERROR_SNIPPETS)
+
+
+def clear_partial_files(directory: Path) -> None:
+    if not directory.is_dir():
+        return
+    for path in list(directory.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        lower = path.name.lower()
+        if lower.endswith((".part", ".ytdl")) or "-frag" in lower:
+            try:
+                path.unlink()
+            except OSError:
+                continue
+
+
+def _clone_opts(opts: dict) -> dict:
+    cloned = dict(opts)
+    if isinstance(cloned.get("paths"), dict):
+        cloned["paths"] = dict(cloned["paths"])
+    if isinstance(cloned.get("outtmpl"), dict):
+        cloned["outtmpl"] = dict(cloned["outtmpl"])
+    if isinstance(cloned.get("postprocessors"), list):
+        cloned["postprocessors"] = [
+            dict(item) if isinstance(item, dict) else item for item in cloned["postprocessors"]
+        ]
+    return cloned
+
+
+def _ytdlp_download(url: str, opts: dict) -> None:
     import yt_dlp
 
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])
+
+
+def run_with_retries(
+    url: str,
+    opts: dict,
+    downloader=None,
+    cancel_event: threading.Event | None = None,
+    retry_delay: float = 0.8,
+) -> None:
+    run = downloader or _ytdlp_download
+    home_raw = (opts.get("paths") or {}).get("home")
+    home = Path(home_raw) if isinstance(home_raw, (str, Path)) else None
+    max_attempts = 3
+    for attempt in range(max_attempts):
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelled()
+        try:
+            run(url, _clone_opts(opts))
+            return
+        except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelled() from exc
+            if attempt >= max_attempts - 1 or not is_retryable_download_error(exc):
+                raise
+            if attempt == 1 and home is not None:
+                clear_partial_files(home)
+            wait_seconds = retry_delay * (attempt + 1)
+            if cancel_event is not None:
+                if cancel_event.wait(wait_seconds):
+                    raise DownloadCancelled() from exc
+            elif wait_seconds > 0:
+                time.sleep(wait_seconds)
+
+
+def default_runner(url: str, opts: dict) -> None:
+    run_with_retries(url, opts)
 
 
 @dataclass
@@ -273,6 +363,12 @@ class Job:
     downloaded: int | None = None
     total: int | None = None
     speed: float | None = None
+    url: str | None = None
+    quality: str | None = None
+    filename: str | None = None
+    compress: bool = False
+    start_time: float | None = None
+    end_time: float | None = None
     hooked_at: float | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -290,6 +386,12 @@ class Job:
                 "downloaded": self.downloaded,
                 "total": self.total,
                 "speed": None if self.speed is None else round(float(self.speed), 1),
+                "url": self.url,
+                "quality": self.quality,
+                "filename": self.filename,
+                "compress": self.compress,
+                "start_time": self.start_time,
+                "end_time": self.end_time,
             }
 
     def update(self, **fields: object) -> None:
@@ -303,16 +405,57 @@ class Job:
 
 
 class DownloadManager:
-    def __init__(self, downloads_dir: Path, runner=None, ffmpeg_ok=None, range_factory=None, on_settled=None, on_start=None):
+    def __init__(
+        self,
+        downloads_dir: Path,
+        runner=None,
+        ffmpeg_ok=None,
+        range_factory=None,
+        on_settled=None,
+        on_start=None,
+        state_path: Path | None = None,
+    ):
         self.downloads_dir = Path(downloads_dir)
         self._runner = runner or default_runner
         self._ffmpeg_ok = ffmpeg_ok if ffmpeg_ok is not None else (lambda: shutil.which("ffmpeg") is not None)
         self._range_factory = range_factory or default_range_factory
         self._on_settled = on_settled
         self._on_start = on_start
+        self._state_path = Path(state_path) if state_path is not None else None
         self.opener = launch_file_manager
         self._jobs: dict[str, Job] = {}
+        self._last_job_id: str | None = None
         self._lock = threading.Lock()
+
+    def _persist_job(self, job: Job) -> None:
+        if self._state_path is None:
+            return
+        payload = json.dumps(job.snapshot(), ensure_ascii=False).encode("utf-8")
+        tmp_path = self._state_path.with_suffix(f"{self._state_path.suffix}.tmp")
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_bytes(payload)
+            os.replace(tmp_path, self._state_path)
+        except OSError:
+            pass
+
+    def _load_persisted_job(self) -> dict | None:
+        if self._state_path is None or not self._state_path.is_file():
+            return None
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("id"), str):
+            return None
+        job_id = data["id"]
+        if data.get("state") in {"queued", "running", "cancelling"} and job_id not in self._jobs:
+            message = "O serviço foi encerrado antes de concluir o download."
+            data = dict(data)
+            data["state"] = "error"
+            data["message"] = message
+            data["error"] = message
+        return data
 
     def busy(self) -> bool:
         with self._lock:
@@ -333,7 +476,12 @@ class DownloadManager:
 
     def get(self, job_id: str) -> dict | None:
         job = self._jobs.get(job_id)
-        return None if job is None else job.snapshot()
+        if job is not None:
+            return job.snapshot()
+        persisted = self._load_persisted_job()
+        if persisted is not None and persisted.get("id") == job_id:
+            return persisted
+        return None
 
     def library(self) -> dict:
         with self._lock:
@@ -341,7 +489,14 @@ class DownloadManager:
                 (job.snapshot() for job in self._jobs.values() if job.state in {"queued", "running", "cancelling"}),
                 None,
             )
-        return {"active": active, "files": self.finished_files()}
+            last_job = self._jobs.get(self._last_job_id) if self._last_job_id else None
+        recent = None
+        if active is None:
+            if last_job is not None:
+                recent = last_job.snapshot()
+            else:
+                recent = self._load_persisted_job()
+        return {"active": active, "recent": recent, "files": self.finished_files()}
 
     def finished_files(self) -> list[dict]:
         directory = self.downloads_dir.expanduser().resolve()
@@ -380,8 +535,18 @@ class DownloadManager:
         with self._lock:
             if any(job.state in {"queued", "running", "cancelling"} for job in self._jobs.values()):
                 raise BusyError("Já existe um download em andamento.")
-            job = Job(id=uuid.uuid4().hex[:12])
+            job = Job(
+                id=uuid.uuid4().hex[:12],
+                url=request.url,
+                quality=request.quality,
+                filename=request.filename,
+                compress=request.compress,
+                start_time=request.start_time,
+                end_time=request.end_time,
+            )
             self._jobs[job.id] = job
+            self._last_job_id = job.id
+        self._persist_job(job)
         if self._on_start is not None:
             self._on_start()
         threading.Thread(target=self._worker, args=(job, request), daemon=True).start()
@@ -425,8 +590,12 @@ class DownloadManager:
             if job.cancel_event.is_set():
                 raise DownloadCancelled()
             watcher.start()
+            opts = self._options(request, temporary, job)
             with track_children(tracker):
-                self._runner(request.url, self._options(request, temporary, job))
+                if self._runner is default_runner:
+                    run_with_retries(request.url, opts, cancel_event=job.cancel_event)
+                else:
+                    self._runner(request.url, opts)
             if job.cancel_event.is_set():
                 raise DownloadCancelled()
             produced = pick_media(temporary, request.quality)
@@ -460,6 +629,7 @@ class DownloadManager:
             stop_watching.set()
             if job.cancel_event.is_set():
                 tracker.stop()
+            self._persist_job(job)
             shutil.rmtree(temporary, ignore_errors=True)
             if self._on_settled is not None:
                 self._on_settled()
@@ -525,10 +695,14 @@ class DownloadManager:
 
         options = {
             "quiet": True,
+            "noprogress": True,
             "no_warnings": True,
             "no_color": True,
             "noplaylist": True,
-            "retries": 3,
+            "retries": 5,
+            "fragment_retries": 5,
+            "extractor_retries": 3,
+            "file_access_retries": 3,
             "paths": {"home": str(temporary)},
             "outtmpl": {"default": "media.%(ext)s"},
             "format": format_selector(request.quality),

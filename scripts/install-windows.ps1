@@ -228,7 +228,7 @@ if (-not (Test-Path -LiteralPath $venvPy) -or -not (Test-PythonCandidate $venvPy
 
 Write-Host "[3/4] Instalando ou atualizando o yt-dlp..."
 $reqFile = Join-Path $Root "host\requirements.txt"
-$pipCode = Invoke-Checked $venvPy @("-m", "pip", "install", "--disable-pip-version-check", "-r", $reqFile)
+$pipCode = Invoke-Checked $venvPy @("-m", "pip", "install", "--upgrade", "--disable-pip-version-check", "-r", $reqFile)
 if ($pipCode -ne 0) {
     $ytCheck = Invoke-Checked $venvPy @("-c", "import yt_dlp")
     if ($ytCheck -ne 0) {

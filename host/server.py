@@ -5,6 +5,7 @@ import os
 import shutil
 import socket
 import socketserver
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -299,11 +300,16 @@ def make_handler(app: App):
                 self._send_json(400, {"error": "Use um link http ou https."})
                 return
             try:
+                if app.idle is not None:
+                    app.idle.pause()
                 facts = app.probe(url)
             except Exception as exc:
                 print(f"[ved] duração indisponível: {exc.__class__.__name__}: {str(exc)[:200]}")
                 self._send_json(200, {"duration": None, "title": None})
                 return
+            finally:
+                if app.idle is not None and not app.manager.busy():
+                    app.idle.touch()
             if not isinstance(facts, dict):
                 facts = {}
             duration = facts.get("duration")
@@ -333,8 +339,11 @@ def make_handler(app: App):
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Mde-Client")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Vary", "Origin")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
     return Handler
 
@@ -410,7 +419,13 @@ def main() -> None:
         settled_seconds=_idle_seconds("MDE_SETTLED_SECONDS", 30),
         enabled=os.environ.get("MDE_IDLE_EXIT") == "1",
     )
-    manager = DownloadManager(downloads, on_settled=idle.note_settled, on_start=idle.pause)
+    state_path = Path(tempfile.gettempdir()) / f"video-extensao-download-{port}.json"
+    manager = DownloadManager(
+        downloads,
+        on_settled=idle.note_settled,
+        on_start=idle.pause,
+        state_path=state_path,
+    )
     idle.busy_check = manager.busy
     app = App(manager, load_catalog(), idle=idle, on_updated=on_idle if idle.enabled else None)
     try:

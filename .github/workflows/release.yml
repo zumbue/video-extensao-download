@@ -21,4 +21,4 @@ jobs:
           python3 scripts/package_extension.py
           gh release create "$GITHUB_REF_NAME" dist/video-extensao-download.zip \
             --title "Video Extensão Download ${GITHUB_REF_NAME#v}" \
-            --notes "Extraia o ZIP e dê dois cliques em Instalar. Os arquivos agora são salvos em Downloads/Mídia baixada, e quem já tinha a pasta antiga Video Extensao Download tem ela renomeada automaticamente ao atualizar."
+            --notes "Extraia o ZIP e dê dois cliques em Instalar. O download agora continua em segundo plano mesmo ao fechar o popup da extensão, reconecta automaticamente ao reabrir e retenta falhas transitórias do YouTube."

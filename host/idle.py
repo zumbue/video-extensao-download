@@ -22,7 +22,14 @@ class IdleWatch:
     def touch(self) -> None:
         if not self.enabled:
             return
+        if self.busy_check is not None and self.busy_check():
+            with self._lock:
+                self._deadline = None
+            return
         with self._lock:
+            if self.busy_check is not None and self.busy_check():
+                self._deadline = None
+                return
             seconds = self.settled_seconds if self._settled else self.idle_seconds
             self._deadline = time.monotonic() + seconds
 
@@ -51,9 +58,16 @@ class IdleWatch:
                 fired = self._fired
             if fired or deadline is None or time.monotonic() < deadline:
                 continue
+            if self.busy_check is not None and self.busy_check():
+                continue
             with self._lock:
                 if self._fired:
                     return
+                if self._deadline is None or time.monotonic() < self._deadline:
+                    continue
+                if self.busy_check is not None and self.busy_check():
+                    self._deadline = None
+                    continue
                 self._fired = True
             self._on_idle()
             return

@@ -345,11 +345,50 @@ class IdleTests(unittest.TestCase):
 
     def test_stays_while_a_download_is_running(self):
         fired = threading.Event()
-        watch = IdleWatch(fired.set, idle_seconds=0.3, settled_seconds=0.3, busy=lambda: True)
+        busy = True
+        watch = IdleWatch(fired.set, idle_seconds=0.2, settled_seconds=0.2, busy=lambda: busy)
         watch.touch()
-        time.sleep(0.8)
+        time.sleep(0.5)
         self.assertFalse(fired.is_set())
+        busy = False
+        time.sleep(0.4)
+        # Um touch() recebido durante o download não deve ter armado prazo pendente.
+        self.assertFalse(fired.is_set())
+        watch.note_settled()
+        self.assertTrue(fired.wait(1.5))
         watch.stop()
+
+    def test_slow_probe_pauses_idle_shutdown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fired = threading.Event()
+            watch = IdleWatch(fired.set, idle_seconds=0.25, settled_seconds=0.25)
+
+            def slow_probe(url):
+                time.sleep(0.55)
+                return {"duration": 42.0, "title": "lento"}
+
+            manager = DownloadManager(directory, runner=lambda url, opts: None, ffmpeg_ok=lambda: True)
+            watch.busy_check = manager.busy
+            server = serve(App(manager, load_catalog(), probe=slow_probe, idle=watch), 0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                watch.note_settled()
+                port = server.server_address[1]
+                status, payload, _headers = call(
+                    port,
+                    "POST",
+                    "/probe",
+                    {"url": "https://youtu.be/abc"},
+                    origin="chrome-extension://abc",
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["duration"], 42.0)
+                self.assertFalse(fired.is_set())
+            finally:
+                watch.stop()
+                server.shutdown()
+                server.server_close()
 
     def test_exits_when_nobody_downloads(self):
         fired = threading.Event()

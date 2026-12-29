@@ -67,6 +67,7 @@ let completedFiles = [];
 let filesStamp = "";
 let liveJob = null;
 let sessionOpen = false;
+let startingDownload = false;
 let cancelling = false;
 let finishedOnce = false;
 let healthTimer = null;
@@ -174,7 +175,7 @@ function trackLive(job) {
 
 function renderDownloads() {
   const active = Boolean(liveJob && (liveJob.state === "queued" || liveJob.state === "running" || liveJob.state === "cancelling"));
-  downloadsToggle.classList.toggle("live", active || Boolean(jobId));
+  downloadsToggle.classList.toggle("live", active || Boolean(jobId) || startingDownload);
   downloadsToggle.setAttribute("aria-expanded", String(downloadsOpen));
   downloadsPanel.hidden = !downloadsOpen;
   if (!downloadsOpen) {
@@ -230,9 +231,12 @@ async function refreshDownloads() {
   if (active && (active.state === "queued" || active.state === "running" || active.state === "cancelling")) {
     liveJob = active;
     if (!jobId) {
+      applyRequestToForm(active);
       jobId = active.id;
       cancelling = active.state === "cancelling";
-      poll();
+      downloadsOpen = true;
+      applyJob(active);
+      scheduleNextPoll();
     }
   }
   downloadsEmpty.textContent = "Nenhum arquivo ainda.";
@@ -407,16 +411,19 @@ function render() {
   const nameReady = globalThis.MDE.sanitizeFilename(filenameInput.value) !== "midia" || filenameInput.value.trim() !== "";
   const blocked = Boolean(health?.ok && !health.resting && (!health.ffmpeg || !health.ytdlp));
   const canDownload = Boolean(network && filenameInput.value.trim() && nameReady && !trim.error && !blocked);
-  downloadButton.disabled = cancelling || (jobId ? false : !canDownload);
-  downloadButton.textContent = cancelling ? "Cancelando..." : (jobId ? "Cancelar" : "Baixar");
+  const busyJob = Boolean(jobId) || startingDownload;
+  downloadButton.disabled = cancelling || startingDownload || (jobId ? false : !canDownload);
+  downloadButton.textContent = startingDownload
+    ? "Iniciando..."
+    : (cancelling ? "Cancelando..." : (jobId ? "Cancelar" : "Baixar"));
   downloadButton.classList.toggle("danger", Boolean(jobId));
   openFolderButton.disabled = !(health?.ok || health?.resting || savedName);
 
   for (const field of [urlInput, filenameInput, compressInput, useTabButton, renameButton, startInput, endInput, startHandle, endHandle]) {
-    field.disabled = Boolean(jobId);
+    field.disabled = busyJob;
   }
   for (const button of qualitiesNode.querySelectorAll("button")) {
-    button.disabled = Boolean(jobId);
+    button.disabled = busyJob;
     button.setAttribute("aria-pressed", String(button.dataset.quality === quality));
   }
 
@@ -621,12 +628,12 @@ function stopHealthLoop() {
 
 function armLocalIdle(seconds) {
   clearTimeout(idleMark);
-  if (!seconds || jobId) {
+  if (!seconds || jobId || startingDownload) {
     return;
   }
   const generation = wakeGeneration;
   idleMark = setTimeout(() => {
-    if (generation !== wakeGeneration || jobId) {
+    if (generation !== wakeGeneration || jobId || startingDownload) {
       return;
     }
     stopHealthLoop();
@@ -685,7 +692,7 @@ async function checkHealth() {
     }
     await delay(250);
   }
-  if (health?.idle_exit && !jobId) {
+  if (health?.idle_exit && !jobId && !startingDownload) {
     armLocalIdle(health.idle_seconds);
   }
   if (health?.ok && health.ffmpeg && health.ytdlp && probeState === "offline") {
@@ -718,7 +725,7 @@ function renderUpdate() {
     return;
   }
   const current = localVersion();
-  const busy = Boolean(jobId) || updateInfo.state === "checking" || updateInfo.state === "updating";
+  const busy = Boolean(jobId) || startingDownload || updateInfo.state === "checking" || updateInfo.state === "updating";
   updateButton.disabled = busy;
   updateButton.classList.toggle("available", Boolean(updateInfo.available));
   if (updateInfo.state === "updating") {
@@ -850,7 +857,7 @@ async function performUpdate() {
 }
 
 async function onUpdateClick() {
-  if (jobId || updateInfo.state === "updating" || updateInfo.state === "checking") {
+  if (jobId || startingDownload || updateInfo.state === "updating" || updateInfo.state === "checking") {
     return;
   }
   if (!updateInfo.available) {
@@ -878,6 +885,60 @@ async function readError(response) {
   }
 }
 
+function ackBackgroundDownload(ackJobId = null) {
+  if (!isExtension() || !browserApi?.runtime?.sendMessage) {
+    return;
+  }
+  try {
+    const p = browserApi.runtime.sendMessage({ type: "mde:ack-download", jobId: ackJobId });
+    if (p?.catch) {
+      p.catch(() => {});
+    }
+  } catch {
+  }
+}
+
+function resumeBackgroundMonitor(targetJobId, req = null) {
+  if (!isExtension() || !browserApi?.runtime?.sendMessage || !targetJobId) {
+    return;
+  }
+  try {
+    const p = browserApi.runtime.sendMessage({
+      type: "mde:resume-monitor",
+      jobId: targetJobId,
+      request: req,
+    });
+    if (p?.catch) {
+      p.catch(() => {});
+    }
+  } catch {
+  }
+}
+
+function applyRequestToForm(req) {
+  if (!req || typeof req !== "object") {
+    return;
+  }
+  if (typeof req.url === "string" && req.url.trim()) {
+    urlInput.value = req.url.trim();
+    videoId = youtubeVideoId(urlInput.value);
+    pageNote.hidden = !pageLink || urlInput.value !== pageLink;
+  }
+  if (req.quality && knownQuality(req.quality)) {
+    quality = req.quality;
+    qualityChosen = true;
+  }
+  if (typeof req.filename === "string" && req.filename.trim()) {
+    filenameInput.value = req.filename.trim();
+    autoName = false;
+  }
+  if (typeof req.compress === "boolean") {
+    compressInput.checked = req.compress;
+  }
+  startInput.value = typeof req.start_time === "number" ? globalThis.MDE.formatTime(req.start_time) : "";
+  endInput.value = typeof req.end_time === "number" ? globalThis.MDE.formatTime(req.end_time) : "";
+}
+
 function noteFinished() {
   finishedOnce = true;
   clearTimeout(idleMark);
@@ -899,11 +960,13 @@ function applyJob(job) {
     return;
   }
   if (job.state === "done") {
+    startingDownload = false;
     cancelling = false;
     jobId = null;
     hideProgress();
     savedName = job.name || savedName;
     setBanner("ok", `Salvo: ${job.name}`);
+    ackBackgroundDownload(job.id);
     noteFinished();
     render();
     saveDraft();
@@ -913,25 +976,30 @@ function applyJob(job) {
     return;
   }
   if (job.state === "error") {
+    startingDownload = false;
     cancelling = false;
     jobId = null;
     setProgress(job.progress || 0, true);
     setBanner("bad", job.error || "O download falhou.");
+    ackBackgroundDownload(job.id);
     noteFinished();
     render();
     saveDraft();
     return;
   }
   if (job.state === "cancelled") {
+    startingDownload = false;
     cancelling = false;
     jobId = null;
     hideProgress();
     setBanner("bad", "Download cancelado.");
+    ackBackgroundDownload(job.id);
     noteFinished();
     render();
     saveDraft();
     return;
   }
+  startingDownload = false;
   clearTimeout(idleMark);
   setBanner("", "");
   const amount = job.progress || (job.state === "running" ? 8 : 0);
@@ -940,7 +1008,13 @@ function applyJob(job) {
   render();
 }
 
+function scheduleNextPoll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(poll, 400);
+}
+
 async function poll() {
+  clearTimeout(pollTimer);
   if (!jobId) {
     return;
   }
@@ -955,7 +1029,7 @@ async function poll() {
     const job = await response.json();
     applyJob(job);
     if (job.state === "queued" || job.state === "running" || job.state === "cancelling") {
-      pollTimer = setTimeout(poll, 400);
+      scheduleNextPoll();
     }
   } catch (error) {
     cancelling = false;
@@ -967,6 +1041,9 @@ async function poll() {
 }
 
 async function startDownload() {
+  if (startingDownload || jobId) {
+    return;
+  }
   setBanner("", "");
   const url = urlInput.value.trim();
   const network = networkOf(url);
@@ -974,6 +1051,65 @@ async function startDownload() {
     setBanner("bad", "Cole um link http ou https.");
     return;
   }
+  const trim = activeTrim();
+  if (trim.error) {
+    setBanner("bad", trim.error);
+    render();
+    return;
+  }
+  if (/\.(mp3|m4a|opus|ogg)$/i.test(filenameInput.value.trim())) {
+    quality = "audio";
+    qualityChosen = true;
+  }
+  const filename = globalThis.MDE.sanitizeFilename(filenameInput.value);
+  filenameInput.value = filename;
+  const requestPayload = {
+    url,
+    quality,
+    filename,
+    compress: compressInput.checked,
+    start_time: network.id === "youtube" ? trim.start : null,
+    end_time: network.id === "youtube" ? trim.end : null,
+  };
+
+  if (isExtension() && browserApi?.runtime?.sendMessage) {
+    clearTimeout(idleMark);
+    clearTimeout(probeTimer);
+    sessionOpen = true;
+    startingDownload = true;
+    setProgress(4, false);
+    progressLabel.textContent = "Iniciando...";
+    render();
+    try {
+      const reply = await browserApi.runtime.sendMessage({
+        type: "mde:start-download",
+        request: requestPayload,
+      });
+      startingDownload = false;
+      if (reply?.health) {
+        health = reply.health;
+      }
+      if (!reply?.ok || !reply?.job) {
+        hideProgress();
+        ackBackgroundDownload(null);
+        setBanner("bad", reply?.error || "Não foi possível começar o download.");
+        render();
+        return;
+      }
+      jobId = reply.job.id;
+      downloadsOpen = true;
+      applyJob(reply.job);
+      scheduleNextPoll();
+      refreshDownloads().catch(() => {});
+    } catch (error) {
+      startingDownload = false;
+      hideProgress();
+      setBanner("bad", error.message || "Não foi possível começar o download.");
+      render();
+    }
+    return;
+  }
+
   if (!health?.ok || health.resting || health.idle) {
     serviceNode.textContent = "iniciando";
     serviceNode.className = "service";
@@ -996,31 +1132,13 @@ async function startDownload() {
     return;
   }
   clearTimeout(idleMark);
-  const trim = activeTrim();
-  if (trim.error) {
-    setBanner("bad", trim.error);
-    render();
-    return;
-  }
-  if (/\.(mp3|m4a|opus|ogg)$/i.test(filenameInput.value.trim())) {
-    quality = "audio";
-    qualityChosen = true;
-  }
-  const filename = globalThis.MDE.sanitizeFilename(filenameInput.value);
-  filenameInput.value = filename;
   downloadButton.disabled = true;
   try {
     const response = await fetch(`${SERVICE}/download`, {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        url,
-        quality,
-        filename,
-        compress: compressInput.checked,
-        start_time: network.id === "youtube" ? trim.start : null,
-        end_time: network.id === "youtube" ? trim.end : null,
-      }),
+      body: JSON.stringify(requestPayload),
+      keepalive: true,
     });
     if (!response.ok) {
       throw new Error(await readError(response));
@@ -1034,7 +1152,7 @@ async function startDownload() {
     downloadsOpen = true;
     await saveDraft();
     applyJob(job);
-    poll();
+    scheduleNextPoll();
     refreshDownloads().catch(() => {});
   } catch (error) {
     setBanner("bad", error.message || "Não foi possível começar o download.");
@@ -1051,7 +1169,24 @@ async function cancelDownload() {
   progressLabel.textContent = "Cancelando...";
   render();
   try {
-    const response = await fetch(`${SERVICE}/jobs/${jobId}/cancel`, { method: "POST", headers });
+    if (isExtension() && browserApi?.runtime?.sendMessage) {
+      const reply = await browserApi.runtime.sendMessage({
+        type: "mde:cancel-download",
+        jobId,
+      });
+      if (!reply?.ok) {
+        throw new Error(reply?.error || "Não foi possível cancelar.");
+      }
+      if (reply.job) {
+        applyJob(reply.job);
+      }
+      return;
+    }
+    const response = await fetch(`${SERVICE}/jobs/${jobId}/cancel`, {
+      method: "POST",
+      headers,
+      keepalive: true,
+    });
     if (!response.ok) {
       throw new Error(await readError(response));
     }
@@ -1088,6 +1223,9 @@ downloadsToggle.addEventListener("click", async () => {
 
 form.addEventListener("submit", (event) => {
   event.preventDefault();
+  if (startingDownload) {
+    return;
+  }
   if (jobId) {
     cancelDownload();
     return;
@@ -1187,6 +1325,12 @@ function noteUrlChange() {
 }
 
 function scheduleProbe() {
+  if (jobId || startingDownload) {
+    clearTimeout(probeTimer);
+    probeSerial += 1;
+    probeState = "idle";
+    return;
+  }
   const url = urlInput.value.trim();
   const network = networkOf(url);
   const id = youtubeVideoId(url);
@@ -1406,6 +1550,143 @@ if (updateButton) {
   updateButton.addEventListener("click", onUpdateClick);
 }
 
+if (browserApi?.storage?.onChanged) {
+  browserApi.storage.onChanged.addListener((changes, area) => {
+    if (area !== "session" || !changes.activeDownload) {
+      return;
+    }
+    const next = changes.activeDownload.newValue;
+    if (!next) {
+      return;
+    }
+    if (startingDownload && next.jobId && next.job) {
+      startingDownload = false;
+      jobId = next.jobId;
+      downloadsOpen = true;
+      applyJob(next.job);
+      if (next.job.state === "queued" || next.job.state === "running" || next.job.state === "cancelling") {
+        scheduleNextPoll();
+      }
+      refreshDownloads().catch(() => {});
+      return;
+    }
+    if (startingDownload && next.state === "error" && !next.jobId) {
+      startingDownload = false;
+      hideProgress();
+      setBanner("bad", next.error || "Não foi possível começar o download.");
+      ackBackgroundDownload(null);
+      render();
+    }
+  });
+}
+
+async function restoreBackgroundDownload(source) {
+  const session = storage();
+  if (!session) {
+    return null;
+  }
+  try {
+    const stored = await session.get(["activeDownload"]);
+    const saved = stored?.activeDownload || null;
+    if (!saved || typeof saved !== "object") {
+      return null;
+    }
+    const active = saved.state === "starting"
+      || saved.state === "queued"
+      || saved.state === "running"
+      || saved.state === "cancelling";
+    if (active) {
+      if (saved.state === "starting" && Date.now() - Number(saved.updatedAt || 0) >= 30000) {
+        ackBackgroundDownload(null);
+        return null;
+      }
+      sessionOpen = true;
+      applyRequestToForm(saved.request || saved.job);
+      if (saved.state === "starting") {
+        startingDownload = true;
+        setProgress(4, false);
+        progressLabel.textContent = "Iniciando...";
+      }
+      return saved;
+    }
+    if (!saved.seen) {
+      if (saved.state === "error" && (source === "empty" || urlInput.value.trim() === saved.request?.url)) {
+        applyRequestToForm(saved.request || saved.job);
+        if (urlInput.value.trim()) {
+          sessionOpen = true;
+        }
+      }
+      return saved;
+    }
+  } catch {
+  }
+  return null;
+}
+
+async function reconcileSavedDownload(saved, source) {
+  if (!saved) {
+    return;
+  }
+  if (saved.state === "starting") {
+    const session = storage();
+    const fresh = session ? (await session.get(["activeDownload"]))?.activeDownload : null;
+    if (fresh && fresh.state !== "starting") {
+      startingDownload = false;
+      await reconcileSavedDownload(fresh, source);
+    }
+    return;
+  }
+  const wasActive = saved.state === "queued" || saved.state === "running" || saved.state === "cancelling";
+  if (wasActive && saved.jobId) {
+    if (!health?.ok) {
+      await wakeService();
+    }
+    if (health?.ok) {
+      try {
+        const response = await fetch(`${SERVICE}/jobs/${saved.jobId}`, { headers });
+        if (response.ok) {
+          const job = await response.json();
+          const stillActive = job.state === "queued" || job.state === "running" || job.state === "cancelling";
+          if (stillActive) {
+            applyRequestToForm(job.url ? job : saved.request);
+            jobId = job.id;
+            cancelling = job.state === "cancelling";
+            downloadsOpen = true;
+            applyJob(job);
+            resumeBackgroundMonitor(job.id, saved.request || null);
+            scheduleNextPoll();
+            refreshDownloads().catch(() => {});
+            return;
+          }
+          if (job.state === "error" && (source === "empty" || urlInput.value.trim() === (job.url || saved.request?.url))) {
+            applyRequestToForm(job.url ? job : saved.request);
+          }
+          applyJob(job);
+          return;
+        }
+      } catch {
+      }
+    }
+    setBanner("bad", "O serviço encerrou antes de concluir o download.");
+    ackBackgroundDownload(saved.jobId);
+    render();
+    return;
+  }
+  if (!saved.seen) {
+    if (saved.state === "done") {
+      savedName = saved.job?.name || savedName;
+      setBanner("ok", savedName ? `Salvo: ${savedName}` : "Arquivo salvo.");
+    } else if (saved.state === "error") {
+      setProgress(saved.job?.progress || 0, true);
+      setBanner("bad", saved.error || saved.job?.error || "O download falhou.");
+    } else if (saved.state === "cancelled") {
+      setBanner("bad", "Download cancelado.");
+    }
+    ackBackgroundDownload(saved.jobId || null);
+    render();
+  }
+}
+
 async function boot() {
   const response = await fetch("networks.json");
   catalog = await response.json();
@@ -1417,7 +1698,7 @@ async function boot() {
   if (!extension || source === "pending" || source === "query" || source === "tab") {
     sessionOpen = true;
   }
-  scheduleProbe();
+  const savedDownload = await restoreBackgroundDownload(source);
   render();
   checkRemoteUpdate(false).catch(() => {});
   if (sessionOpen) {
@@ -1426,8 +1707,15 @@ async function boot() {
     health = { idle: true };
     render();
   }
-  if (jobId) {
-    poll();
+  if (savedDownload) {
+    await reconcileSavedDownload(savedDownload, source);
+  }
+  if (health?.ok && !health.idle && !health.resting && !jobId && !startingDownload) {
+    await refreshDownloads().catch(() => {});
+  }
+  if (!jobId && !startingDownload) {
+    scheduleProbe();
+    render();
   }
 }
 

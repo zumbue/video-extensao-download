@@ -124,7 +124,7 @@ if [[ ! -x .venv/bin/python ]] || ! .venv/bin/python -c 'import sys' >/dev/null 
   python3 -m venv .venv
 fi
 
-if ! .venv/bin/python -m pip install -r host/requirements.txt; then
+if ! .venv/bin/python -m pip install --upgrade -r host/requirements.txt; then
   if ! .venv/bin/python -c 'import yt_dlp' >/dev/null 2>&1; then
     gui error "Não consegui instalar o yt-dlp. Confira a internet e abra Instalar de novo."
     exit 1
